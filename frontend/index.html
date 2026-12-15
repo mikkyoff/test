@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>OHLC Fidelity Test</title>
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    body { margin: 0; background: #131722; font-family: monospace; color: #d1d4dc; font-size: 12px; }
+    .header { padding: 8px; text-align: center; background: #1e222d; border-bottom: 1px solid #2a2e39; font-family: sans-serif; }
+    .row { display: flex; height: calc(50vh - 20px); border-bottom: 1px solid #2a2e39; }
+    .chart-pane { flex: 2; display: flex; flex-direction: column; border-right: 1px solid #2a2e39; }
+    .table-pane { flex: 1; overflow-y: auto; padding: 4px 8px; }
+    .title { padding: 4px 8px; background: #161a25; border-bottom: 1px solid #2a2e39; font-family: sans-serif; }
+    .chart { flex: 1; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: right; padding: 2px 6px; border-bottom: 1px solid #1e222d; white-space: nowrap; }
+    th { position: sticky; top: 0; background: #161a25; }
+    td.time { text-align: left; }
+    tr.forming td { color: #FFD700; }
+  </style>
+</head>
+<body>
+<div class="header" id="status">Connecting...</div>
+
+<div class="row" id="row-AUDCAD_otc">
+  <div class="chart-pane">
+    <div class="title">AUDCAD_otc · 15s</div>
+    <div class="chart" id="chart-AUDCAD_otc"></div>
+  </div>
+  <div class="table-pane" id="table-AUDCAD_otc">
+    <table>
+      <thead><tr><th class="time">Time (UTC)</th><th>Open</th><th>High</th><th>Low</th><th>Close</th></tr></thead>
+      <tbody id="tbody-AUDCAD_otc"></tbody>
+    </table>
+  </div>
+</div>
+
+<div class="row" id="row-EURGBP_otc">
+  <div class="chart-pane">
+    <div class="title">EURGBP_otc · 15s</div>
+    <div class="chart" id="chart-EURGBP_otc"></div>
+  </div>
+  <div class="table-pane" id="table-EURGBP_otc">
+    <table>
+      <thead><tr><th class="time">Time (UTC)</th><th>Open</th><th>High</th><th>Low</th><th>Close</th></tr></thead>
+      <tbody id="tbody-EURGBP_otc"></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+  const SYMBOLS = ["AUDCAD_otc", "EURGBP_otc"];
+  const chartSeries = {};
+  const tableBodies = {};
+  const historyCache = {};
+  let formingCache = {};
+
+  function epochToUtcString(epoch) {
+    const d = new Date(epoch * 1000);
+    return d.toISOString().replace("T", " ").slice(0, 19);
+  }
+
+  function initSymbol(sym) {
+    const chart = LightweightCharts.createChart(document.getElementById(`chart-${sym}`), {
+      layout: { background: { color: '#131722' }, textColor: '#d1d4dc' },
+      grid: { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } },
+      timeScale: { timeVisible: true, secondsVisible: true },
+      priceScale: { mode: 0, autoScale: true },  // normal price scale, not percentage
+    });
+    const series = chart.addCandlestickSeries({
+      upColor: '#26a69a', downColor: '#ef5350', borderVisible: false,
+      wickUpColor: '#26a69a', wickDownColor: '#ef5350',
+    });
+    chartSeries[sym] = series;
+    tableBodies[sym] = document.getElementById(`tbody-${sym}`);
+    historyCache[sym] = [];
+    formingCache[sym] = null;
+  }
+
+  function renderTable(sym) {
+    const tbody = tableBodies[sym];
+    const rows = [...historyCache[sym]];
+    if (formingCache[sym]) rows.push(formingCache[sym]);
+    // newest first
+    rows.reverse();
+    tbody.innerHTML = "";
+    for (const c of rows) {
+      const tr = document.createElement("tr");
+      if (!c.is_closed) tr.className = "forming";
+      tr.innerHTML = `
+        <td class="time">${epochToUtcString(c.time)}</td>
+        <td>${c.open}</td>
+        <td>${c.high}</td>
+        <td>${c.low}</td>
+        <td>${c.close}</td>`;
+      tbody.appendChild(tr);
+    }
+  }
+
+  // For the chart only: parse strings to numbers. The table always uses the raw strings.
+  function chartCandle(c) {
+    return {
+      time: c.time,
+      open: parseFloat(c.open),
+      high: parseFloat(c.high),
+      low: parseFloat(c.low),
+      close: parseFloat(c.close),
+    };
+  }
+
+  SYMBOLS.forEach(initSymbol);
+
+  const status = document.getElementById("status");
+  const ws = new WebSocket(`wss://${location.host}/ws`);
+  ws.onopen = () => status.innerText = "Connected";
+  ws.onclose = () => status.innerText = "Disconnected";
+
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    const sym = msg.symbol;
+    if (!chartSeries[sym]) return;
+
+    if (msg.type === "snapshot") {
+      historyCache[sym] = msg.history || [];
+      formingCache[sym] = msg.forming || null;
+      const histForChart = historyCache[sym].map(chartCandle);
+      chartSeries[sym].setData(histForChart);
+      if (formingCache[sym]) chartSeries[sym].update(chartCandle(formingCache[sym]));
+      renderTable(sym);
+    } else if (msg.type === "closed") {
+      historyCache[sym] = msg.history || [];
+      formingCache[sym] = null;
+      chartSeries[sym].setData(historyCache[sym].map(chartCandle));
+      renderTable(sym);
+    } else if (msg.type === "forming") {
+      formingCache[sym] = msg.candle;
+      chartSeries[sym].update(chartCandle(msg.candle));
+      renderTable(sym);
+    }
+  };
+</script>
+</body>
+</html>
