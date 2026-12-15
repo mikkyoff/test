@@ -1,0 +1,4 @@
+fastapi
+uvicorn[standard]
+websockets
+binaryoptionstoolsv2==0.2.18
