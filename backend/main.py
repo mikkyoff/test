@@ -2,7 +2,7 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -11,7 +11,7 @@ from BinaryOptionsToolsV2 import PocketOptionAsync
 
 SSID = os.environ.get("POCKET_OPTION_SSID")
 ASSETS = ["AUDCAD_otc", "EURGBP_otc"]
-PERIOD = 300
+PERIOD = 300          # 5 minutes in seconds
 N_CLOSED = 50
 
 candle_store = {a: [] for a in ASSETS}
@@ -23,7 +23,6 @@ def to_epoch(ts) -> int:
     if isinstance(ts, (int, float)):
         return int(ts)
     if isinstance(ts, str):
-        from datetime import datetime, timezone
         try:
             return int(datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp())
         except ValueError:
@@ -32,9 +31,8 @@ def to_epoch(ts) -> int:
 
 
 def raw_candle(c: dict) -> dict:
-    """Keep OHLC as exact strings so the frontend can display them verbatim."""
     return {
-        "time": to_epoch(c["timestamp"]),
+        "time": to_epoch(c.get("time", c.get("timestamp"))),
         "open": str(c["open"]),
         "high": str(c["high"]),
         "low": str(c["low"]),
@@ -44,32 +42,43 @@ def raw_candle(c: dict) -> dict:
 
 
 async def stream_asset(client: PocketOptionAsync, symbol: str):
-    print(f"[{symbol}] aligned stream starting...")
+    print(f"[{symbol}] get_candles_live stream starting...")
     while True:
         try:
-            sub = await client.subscribe_symbol_time_aligned(symbol, timedelta(seconds=PERIOD))
-            async for candle in sub:
-                rc = raw_candle(candle)
-                if rc["is_closed"]:
-                    store = candle_store[symbol]
-                    if store and store[-1]["time"] == rc["time"]:
-                        store[-1] = rc
-                    else:
-                        store.append(rc)
-                        if len(store) > N_CLOSED:
-                            store.pop(0)
-                    forming_store[symbol] = None
-                    msg = {"symbol": symbol, "type": "closed", "candle": rc, "history": store}
-                else:
+            async for closed_candles, forming_candle in client.get_candles_live(
+                symbol, period=PERIOD, hours=24.0, max_rows=N_CLOSED
+            ):
+                # Update the closed history
+                if closed_candles:
+                    converted = []
+                    for c in closed_candles[-N_CLOSED:]:
+                        rc = raw_candle(c)
+                        rc["is_closed"] = True
+                        converted.append(rc)
+                    candle_store[symbol] = converted
+                    msg = {"symbol": symbol, "type": "closed", "history": converted}
+                    for ws in subscribers[:]:
+                        try:
+                            await ws.send_text(json.dumps(msg))
+                        except Exception:
+                            if ws in subscribers:
+                                subscribers.remove(ws)
+
+                # Update the forming candle
+                if forming_candle:
+                    rc = raw_candle(forming_candle)
+                    rc["is_closed"] = False
                     forming_store[symbol] = rc
                     msg = {"symbol": symbol, "type": "forming", "candle": rc}
+                    for ws in subscribers[:]:
+                        try:
+                            await ws.send_text(json.dumps(msg))
+                        except Exception:
+                            if ws in subscribers:
+                                subscribers.remove(ws)
 
-                for ws in subscribers[:]:
-                    try:
-                        await ws.send_text(json.dumps(msg))
-                    except Exception:
-                        if ws in subscribers:
-                            subscribers.remove(ws)
+                await asyncio.sleep(0.1)
+
         except Exception as e:
             print(f"[{symbol}] stream error: {e!r}. Backing off 10s...")
             await asyncio.sleep(10)
@@ -81,7 +90,7 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("POCKET_OPTION_SSID is not set")
     async with PocketOptionAsync(SSID) as client:
         await client.wait_for_assets()
-        print("[lifespan] connected, starting streams")
+        print("[lifespan] connected, starting get_candles_live streams")
         tasks = [asyncio.create_task(stream_asset(client, a)) for a in ASSETS]
         yield
         for t in tasks:
@@ -95,13 +104,19 @@ app = FastAPI(lifespan=lifespan)
 async def health():
     return JSONResponse({
         "status": "ok",
-        "assets": {a: {"closed": len(candle_store[a]), "forming": forming_store[a] is not None} for a in ASSETS},
+        "assets": {
+            a: {
+                "closed": len(candle_store[a]),
+                "forming": forming_store[a] is not None,
+                "forming_ohlc": forming_store[a],
+            }
+            for a in ASSETS
+        },
     })
 
 
 @app.get("/snapshot")
 async def snapshot():
-    """Optional REST snapshot: returns the exact string OHLC for every stored candle."""
     return JSONResponse({
         "assets": {
             a: {"history": candle_store[a], "forming": forming_store[a]}
